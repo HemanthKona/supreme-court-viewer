@@ -328,8 +328,9 @@ namespace Scv.Api.Controllers
 
                         var allowedYouthDocuments = new[]
                         {
+                            "Information",
                             "Release Order",
-                            "Information"
+                            "Release Order - Youth"
                         };
 
                         bool isYouthDocAllowed = youthForm != null &&
