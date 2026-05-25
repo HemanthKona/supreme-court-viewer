@@ -34,6 +34,7 @@ namespace Scv.Api.Services.Files
         private readonly string _applicationCode;
         private readonly string _requestAgencyIdentifierId;
         private readonly string _requestPartId;
+        private readonly bool _isCounsel;
 
         #endregion
 
@@ -50,6 +51,7 @@ namespace Scv.Api.Services.Files
             _applicationCode = user.ApplicationCode();
             _requestAgencyIdentifierId = user.AgencyCode();
             _requestPartId = user.ParticipantId();
+            _isCounsel = user.IsVcUser();
             _cache = cache;
         }
 
@@ -137,9 +139,14 @@ namespace Scv.Api.Services.Files
             var detail = _mapper.Map<RedactedCriminalFileDetailResponse>(fileDetail);
             var documents = PopulateDetailDocuments(fileContent);
             detail = await PopulateBaseDetail(detail);
-            detail.Appearances = appearances;
+
+            var restrictedPartIds = GetRestrictedPartIdsForCriminal(detail, fileContent);
+
+            detail.Appearances = PopulateDetailAppearances(appearances, restrictedPartIds);
+
             detail.Witness = await PopulateDetailWitnesses(detail);
-            detail.Participant = await PopulateDetailParticipants(detail, documents, fileContent.AccusedFile);
+            detail.Participant = await PopulateDetailParticipants(detail, documents, fileContent.AccusedFile, restrictedPartIds);
+
             detail.HearingRestriction = await PopulateDetailHearingRestrictions(detail);
             detail.Crown = PopulateDetailCrown(detail);
             return detail;
@@ -304,6 +311,25 @@ namespace Scv.Api.Services.Files
             }).ToList();
         }
 
+        /// <summary>
+        /// Filters appearance records for restricted participants without mutating the cached appearances instance.
+        /// </summary>
+        private CriminalFileAppearances PopulateDetailAppearances(CriminalFileAppearances appearances, HashSet<string> restrictedPartIds)
+        {
+            // Create a new object to avoid mutating the cached instance
+            if (restrictedPartIds.Count > 0 && appearances?.ApprDetail != null)
+                return new CriminalFileAppearances
+                {
+                    ResponseCd = appearances.ResponseCd,
+                    ResponseMessageTxt = appearances.ResponseMessageTxt,
+                    FutureRecCount = appearances.FutureRecCount,
+                    HistoryRecCount = appearances.HistoryRecCount,
+                    ApprDetail = appearances.ApprDetail.Where(a => !restrictedPartIds.Contains(a.PartId)).ToList()
+                };
+
+            return appearances;
+        }
+
         private async Task<ICollection<CriminalWitness>> PopulateDetailWitnesses(RedactedCriminalFileDetailResponse detail)
         {
             foreach (var witness in detail.Witness)
@@ -315,10 +341,16 @@ namespace Scv.Api.Services.Files
             return detail.Witness;
         }
 
-        private async Task<ICollection<CriminalParticipant>> PopulateDetailParticipants(RedactedCriminalFileDetailResponse detail, ICollection<CriminalDocument> documents, ICollection<CfcAccusedFile> accusedFiles)
+        /// <summary>
+        /// Populates participant details and skips count and ban processing for restricted participants.
+        /// </summary>
+        private async Task<ICollection<CriminalParticipant>> PopulateDetailParticipants(RedactedCriminalFileDetailResponse detail, ICollection<CriminalDocument> documents, ICollection<CfcAccusedFile> accusedFiles, HashSet<string> restrictedPartIds = null)
         {
             foreach (var participant in detail.Participant)
             {
+                if (restrictedPartIds != null && restrictedPartIds.Contains(participant.PartId))
+                    continue;
+
                 participant.Document = documents.Where(doc => doc.PartId == participant.PartId).ToList();
                 participant.HideJustinCounsel = false;   //TODO tie this to a permission. View Witness List permission
                 //TODO COUNSEL? This would have to come from law society data, which is stored in a CSV file. 
@@ -328,7 +360,7 @@ namespace Scv.Api.Services.Files
                     participant.Ban.AddRange(PopulateBans(accusedFile));
                 }
             }
-            return detail.Participant;
+            return detail.Participant.Where(p => restrictedPartIds == null || !restrictedPartIds.Contains(p.PartId)).ToList();
         }
 
         private async Task<RedactedCriminalFileDetailResponse> PopulateBaseDetail(RedactedCriminalFileDetailResponse detail)
@@ -384,7 +416,7 @@ namespace Scv.Api.Services.Files
                 AttendanceMethodDesc = await _lookupService.GetCriminalAssetsDescriptions(attendanceMethod?.AttendanceMethodCd),
                 AppearanceMethodCd = appearanceMethod?.AppearanceMethodCd,
                 AppearanceMethodDesc = await _lookupService.GetCriminalAssetsDescriptions(appearanceMethod?.AppearanceMethodCd)
-        };
+            };
         }
 
         private async Task<CriminalAdjudicator> PopulateAppearanceDetailAdjudicator(CfcAppearance appearanceFromAccused, ICollection<ClAttendanceMethod> attendanceMethods, ICollection<JCCommon.Clients.FileServices.CriminalAppearanceMethod> appearanceMethods)
@@ -490,5 +522,62 @@ namespace Scv.Api.Services.Files
         #endregion Criminal Appearance Details
 
         #endregion
+
+        #region Restrict Youth Criminal File Access 
+            /// <summary>
+        /// Checks criminal file content for participants whose appearances ended more than 60 days ago.
+        /// Returns a HashSet of PartIds that should be excluded from appearances.
+        /// Business rules:
+        /// - If an appearance count has AppearanceResult "END" and the AppearanceDate is older than 60 days: participant is excluded
+        /// - If AppearanceResult is "END" but AppearanceDate is within the 60-day window: access is permitted
+        /// - If no appearance count has AppearanceResult "END": access is permitted
+        /// </summary>
+        /// <param name="filecontentData">Criminal file content data containing accused file details</param>
+        /// <returns>HashSet of PartIds to exclude from appearances</returns>
+        private HashSet<string> GetRestrictedPartIds(CriminalFileContent filecontentData)
+        {
+            var restrictedPartIds = new HashSet<string>();
+
+            if (filecontentData?.AccusedFile != null)
+            {
+                foreach (var accusedFile in filecontentData.AccusedFile)
+                {
+                    if (!string.IsNullOrEmpty(accusedFile.PartId) && accusedFile.Appearance != null)
+                    {
+                        // Check if any appearance has result "END" with date older than 60 days
+                        bool hasExpiredEndResult = accusedFile.Appearance.Any(appearance =>
+                            appearance?.AppearanceCount != null &&
+                            appearance.AppearanceCount.Any(count =>
+                                string.Equals(count?.AppearanceResult, "END", StringComparison.OrdinalIgnoreCase) &&
+                                DateTime.TryParse(appearance.AppearanceDate, out var appearanceDt) &&
+                                DateTime.Today > appearanceDt.AddDays(60)));
+
+                        if (hasExpiredEndResult)
+                        {
+                            restrictedPartIds.Add(accusedFile.PartId);
+                        }
+                    }
+                }
+            }
+
+            return restrictedPartIds;
+        }
+
+        /// <summary>
+        /// Returns restricted participant IDs for youth criminal files when the current user is counsel.
+        /// Uses the file detail and file content already loaded by the caller.
+        /// </summary>
+        private HashSet<string> GetRestrictedPartIdsForCriminal(RedactedCriminalFileDetailResponse detail, CriminalFileContent fileContent)
+        {
+            // Only counsel have restricted youth access; others return empty set
+            if (!_isCounsel) return new HashSet<string>();
+
+            // Only restrict for youth criminal files
+            if (detail?.CourtClassCd != CriminalFileDetailResponseCourtClassCd.Y) return new HashSet<string>();
+
+            return GetRestrictedPartIds(fileContent);
+        }
+
+        #endregion Restrict Youth Criminal File Access
     }
 }
