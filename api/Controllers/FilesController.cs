@@ -330,6 +330,7 @@ namespace Scv.Api.Controllers
                         {
                             "Information",
                             "Release Order",
+                            "Release Order - Yth",
                             "Release Order - Youth"
                         };
 
